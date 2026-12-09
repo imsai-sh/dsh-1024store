@@ -77,7 +77,12 @@ export const SAMPLE_TERMS: readonly BlockedTerm[] = [
   { normalized: 'shit', category: 'abuse' },
 ]
 
-const CLASSIFY_MODEL = '@cf/deepseek-ai/deepseek-v4-flash-0731'
+/**
+ * Cloudflare 在 2026-11-20 停用了 deepseek-v4-flash-0731，之后对它的调用一律
+ * 410（错误码 5028），审核会因此 fail closed、拒掉所有发帖。换成 Cloudflare
+ * 推荐的替代。
+ */
+export const CLASSIFY_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1017'
 
 /**
  * 分类提示词。要求模型只输出一个词，且明确列出「不算违规」的情形 ——
@@ -108,18 +113,39 @@ ok         —— 其余全部
 只输出一个词：political / sexual / abuse / spam / ok`
 
 /**
+ * 新一代模型回 OpenAI 形状（choices[0].message.content），老模型回
+ * { response }。两种都认：只读 response 的话，新模型的答案永远是空串，
+ * 分类器会悄无声息地全部放行。
+ */
+interface ClassifierReply {
+  choices?: { message?: { content?: string | null } }[]
+  response?: unknown
+}
+
+export function replyText(reply: ClassifierReply | null | undefined): string {
+  const content = reply?.choices?.[0]?.message?.content
+  if (typeof content === 'string') return content
+  return typeof reply?.response === 'string' ? reply.response : ''
+}
+
+/**
  * 语义分类。词表放行之后才跑。
  *
  * 失败时抛错而不是放行 —— 见 moderate() 里对失败的处理。
  */
 async function classify(env: Env, body: string): Promise<ModerationCategory | null> {
-  const response = await env.AI.run(CLASSIFY_MODEL, {
+  // 绑定的类型表只收录已登记的模型名；模型名在这里是配置。
+  const run = env.AI.run.bind(env.AI) as unknown as (model: string, input: object) => Promise<ClassifierReply>
+  const reply = await run(CLASSIFY_MODEL, {
     messages: [{ role: 'user', content: CLASSIFY_PROMPT.replace('{{BODY}}', body) }],
-    max_tokens: 8,
+    // 这个模型默认先推理再作答，推理会吃掉这 8 个 token，正文就是空的。
+    // 只要一个词，关掉推理。
+    reasoning_effort: 'none',
+    max_completion_tokens: 8,
     temperature: 0,
-  }) as { response?: string }
+  })
 
-  const answer = (response.response ?? '').trim().toLowerCase()
+  const answer = replyText(reply).trim().toLowerCase()
   for (const category of MODERATION_CATEGORIES) {
     if (answer.startsWith(category)) return category
   }
