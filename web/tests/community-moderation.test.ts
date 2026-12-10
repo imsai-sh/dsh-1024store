@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  CLASSIFY_MODEL,
   matchBlockedTerms,
   moderate,
   normalizeForMatching,
+  replyText,
   type BlockedTerm,
 } from '../worker/community/moderation'
 import {
@@ -81,12 +83,13 @@ describe('matchBlockedTerms', () => {
   })
 })
 
+// 现役模型回 OpenAI 形状；老的 { response } 形状单独测一条。
 function aiEnv(answer: string | Error): Env {
   return {
     AI: {
       run: async () => {
         if (answer instanceof Error) throw answer
-        return { response: answer }
+        return { choices: [{ message: { role: 'assistant', content: answer } }] }
       },
     },
   } as unknown as Env
@@ -110,6 +113,37 @@ describe('moderate', () => {
   it('allows what both layers pass', async () => {
     const verdict = await moderate(aiEnv('ok'), '把 harness 的 profile 脚本重写了一遍', { terms: TERMS })
     expect(verdict).toEqual({ allowed: true })
+  })
+
+  it('calls the current model with reasoning off and a token cap', async () => {
+    const calls: { model: string, input: Record<string, unknown> }[] = []
+    const env = {
+      AI: {
+        run: async (model: string, input: Record<string, unknown>) => {
+          calls.push({ model, input })
+          return { choices: [{ message: { content: 'ok' } }] }
+        },
+      },
+    } as unknown as Env
+    expect(await moderate(env, '正常内容', { terms: [] })).toEqual({ allowed: true })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.model).toBe(CLASSIFY_MODEL)
+    expect(CLASSIFY_MODEL).toBe('@cf/deepseek-ai/deepseek-v4.1-flash-1017')
+    // 推理不关的话，8 个 token 全花在推理上，正文为空，分类器等于没开。
+    expect(calls[0]!.input).toMatchObject({ reasoning_effort: 'none', max_completion_tokens: 8, temperature: 0 })
+  })
+
+  it('still reads the older { response } reply shape', async () => {
+    const env = { AI: { run: async () => ({ response: 'spam' }) } } as unknown as Env
+    expect(await moderate(env, '加我微信领福利', { terms: [] }))
+      .toEqual({ allowed: false, category: 'spam', source: 'classifier' })
+  })
+
+  it('reads the answer from choices, not only from response', () => {
+    expect(replyText({ choices: [{ message: { content: 'sexual' } }] })).toBe('sexual')
+    expect(replyText({ response: 'abuse' })).toBe('abuse')
+    expect(replyText({ choices: [{ message: { content: null } }] })).toBe('')
+    expect(replyText(undefined)).toBe('')
   })
 
   it('allows an answer it cannot parse rather than guessing', async () => {
